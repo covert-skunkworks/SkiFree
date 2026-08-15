@@ -65,18 +65,38 @@ inadvisable: the summit has a guard.
 
 ## Implementation notes
 
-- Fixed-timestep game loop at 25 Hz with vsync rendering; sprites draw with
-  white as the transparent color, matching the original's white slope.
+- Fixed-timestep game loop at 25 Hz (the original's `SetTimer` period is
+  40 ms) with vsync rendering; sprites draw with white as the transparent
+  color, matching the original's white slope.
+- Player physics comes from the original's skier state table: world scale
+  16 px = 1 m, velocities in integer px/frame, and every acceleration is
+  exactly +/-1 px/frame per frame. Per-state targets (vy/vx): down 16/0,
+  slight turn 12/1, steep turn 6/4, traverse 0/8, stand 0/0; fast mode (F)
+  raises the downhill cap to 20-24 px/frame. Top speed is therefore 25 m/s
+  (37 m/s with F), matching the original HUD.
 - The skier pose table was recovered by pixel-analysis of the original
   sprites: they form **interleaved mirror pairs** (2/5, 3/6, 4/7, 9/8,
   11/10), not a left block and a right block. Sprite 1 is the straight-down
   pose (front view — the skier descends toward the camera) and 17 is the
   airborne pose; the turn fan is 7 states, stand→traverse→diagonal→down,
   with the upright "glide" poses (10/11) shown for slow traverses.
-- World is generated procedurally in 256-px bands as you descend; courses
-  are laid out deterministically at reset. Flat ground markings (ice,
-  moguls, ramps, decals) render in an underlay pass so they never occlude
-  skiers; the yeti always draws on top.
+- World generation matches the algorithm recovered from the original exe's
+  disassembly: objects spawn one at a time just off-screen (60 px past an
+  edge), and the live-object budget grows with distance descended, so the
+  summit is sparse and the slope fills in as you go. The three courses are
+  spawn *regions* at the original's coordinates — slalom x [-576,-320] to
+  8640 px, freestyle x [-160,160] and tree slalom x [320,512] both to
+  16640 px (2000 m — the yeti's doorstep) — each with its own type table:
+  freestyle rolls 30% moguls / 20% ramps, tree slalom is dense trees with
+  the occasional dog, the slalom strip gets only ice patches. Sub-mixes are
+  the original's too: trees 6:1:1 small/dead/big, rocks 3:1 rock/stump,
+  moguls 2:1 small/large. Fixed furniture (signs, banners, gates, lift) is
+  placed at reset and never culled.
+- Flat ground markings (ice, moguls, ramps, decals) render in an underlay
+  pass so they never occlude skiers; the yeti always draws on top.
+- Mouse control works like the original: the skier steers toward the
+  pointer after any mouse input; pressing an arrow key hands control back
+  to the keyboard.
 - HUD text uses a white-on-black font atlas whose brightness becomes
   per-pixel alpha at load, so antialiased glyph edges blend cleanly when
   tinted; a small built-in pixel font is the fallback if the atlas is

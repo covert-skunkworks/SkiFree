@@ -34,6 +34,10 @@
 //---------------------------------------------------------------------------
 //
 //  NOTES:
+//      - Physics and world generation follow the original exe (recovered by
+//        disassembly): 40 ms tick, 16 px = 1 m, velocities in px/frame with
+//        +/-1 px/frame^2 acceleration, per-state speed targets, region-based
+//        spawn tables with distance-scaled density caps.
 //      - Text uses a proportional atlas (assets/font.bmp + font.txt, shipped
 //        with the project); a small built-in pixel font is the fallback.
 //        The atlas is white-on-black and its brightness becomes per-pixel
@@ -149,32 +153,52 @@ enum {
     SPR_MAX         = 90
 };
 
-// Tuning (identical to ski.c)
-#define TICK_MS      40            // 25 Hz
-#define FX           16            // fixed-point scale
-#define PIX_PER_M    8             // world scale: 8 px = 1 m
-#define VMAX         (11*FX)       // top speed, px/tick
-#define VMAX_FAST    (18*FX)       // top speed in fast mode
-#define ACCEL        (7*FX/8)
-#define YETI_SPEED   ((int)(13.2*FX)) // faster than VMAX, slower than F
+// Tuning - all values recovered from the original exe's disassembly:
+// SetTimer period 0x28 = 40 ms (25 Hz); HUD shows meters as y/16, so
+// 16 px = 1 m; velocities are integer px/frame; every acceleration is
+// +/-1 px/frame per frame (state table at 0x40a308).
+#define TICK_MS      40
+#define FX           16            // fixed-point scale for positions
+#define PIX_PER_M    16
+#define YETI_SPEED   17            // px/frame: outruns you, loses to F
 #ifndef YETI_AT_M
-#define YETI_AT_M    2000          // first yeti appears here
+#define YETI_AT_M    2000          // first yeti appears here (32000 px)
 #endif
 #define UPHILL_GUARD_PX  700       // climb this far above the start...
-#define GEN_BAND     256           // world generated in bands this tall
-#define WORLD_HALF_W 2600
 #define MAX_OBJ      4096
 #define MAX_TRACK    512
 #define MAX_DRAW     1024
 
-// Direction fan: 0=stand-L 1=trav-L 2=diag-L 3=down 4=diag-R 5=trav-R 6=stand-R
-#define DIR_DOWN   3
-#define DIR_MAX    6
+// Direction fan, matching the original's skier state table:
+// 0=stand-L 1=trav-L 2=steep-L 3=slight-L 4=down 5=slight-R 6=steep-R
+// 7=trav-R 8=stand-R
+#define DIR_DOWN   4
+#define DIR_MAX    8
 
-// Course layout (world x): slalom [-1500,-500]  tree [-400,400]  free [420,1100]
-#define COURSE_TOP   400
-#define COURSE_LEN   (700*PIX_PER_M)      // 700 m of racing
-#define LIFT_X       1250
+// Course regions, taken from the original exe's spawner (world px):
+//   slalom     x [-576,-320]  y [640, 8640]   (ice patches, sparse) = 540 m
+//   freestyle  x [-160, 160]  y [640, 16640]  (bumps 30%, ramps 20%) = 1040 m
+//   tree slal. x [ 320, 512]  y [640, 16640]  (dense trees) = 1040 m
+#define COURSE_TOP     640
+#define SLALOM_L     (-576)
+#define SLALOM_R     (-320)
+#define SLALOM_END    8640
+#define FREE_L       (-160)
+#define FREE_R         160
+#define TREE_L         320
+#define TREE_R         512
+#define LONG_END     16640
+// chairlift (exact, from the init code at 0x404f63): towers at x=-128
+// every 2048 px, up-chairs at x=-112 (vy -2), down-chairs at x=-144 (vy +2)
+#define LIFT_X       (-128)
+#define LIFT_TOP     (-1024)
+#define LIFT_BOTTOM  23552
+// world walls (invisible boundary objects in the original init)
+#define WORLD_XMAX   16060
+#define WORLD_YMIN   (-2060)
+#define WORLD_YMAX   32060
+
+typedef enum { RG_OPEN, RG_SLALOM, RG_FREE, RG_TREE } Region;
 
 // Built-in fallback font geometry
 #define FONT_SCALE 2
@@ -199,33 +223,36 @@ typedef enum {
     T_NOVICE,
     T_BOARDER,
     T_SLED,            // kid on a sled
-    T_SLICK,           // ice: fast, no steering (drawn as ellipse)
-    T_CRUD             // chewed-up snow: slows you (sprite 27)
+    T_MOGULS           // bumpy patch (sprite 27): rattles you, kills speed
 } ObjType;
 
 typedef struct {
     ObjType type;
     int     spr, x, y, aux, state, frame, vx;
+    int     keep;      // fixed layout - never culled behind the camera
 } Obj;
 
 typedef struct { int x, y; } TrackPt;
 
-typedef enum { P_SKI, P_AIR, P_CRASH, P_GETUP, P_WALKUP, P_EATEN } PState;
+// P_CRASH = sliding tangled (OUCH pose, velocities decay 1 px/frame),
+// P_SIT = stopped, waiting for a key - the original's states 11 and 12
+typedef enum { P_SKI, P_AIR, P_CRASH, P_SIT, P_GETUP, P_WALKUP, P_EATEN } PState;
 
 typedef struct {
     int    x, y;        // world pos * FX
-    int    v;           // scalar speed * FX
+    int    vx, vy;      // velocity, px/frame (original units)
     int    dir;         // 0..DIR_MAX
     PState state;
     int    timer;       // state timer
     int    z, vz;       // air height * FX
+    int    airPose;     // SPR_STAR for bump pops, SPR_AIR for ramps
     int    flipping;    // 0 = no, else flip anim counter
     int    flips;
     int    airTicks;
     long   style;
     int    fast;        // F held
     int    invuln;      // post-crash grace ticks (blinking)
-    int    onIce;       // sliding on a slick patch - steering locked
+    int    unused0;     // (kept for layout stability)
     SDL_Keycode pendingKey; // key pressed during crash, applied on standup
 } Player;
 
@@ -256,11 +283,18 @@ typedef struct { int x, w; } GlyphMetric;
 //------------------- Local variables and structures ------------------------
 //---------------------------------------------------------------------------
 
-static const int dirVX[7] = { 0, -245, -160, 0,  160, 245, 0 };
-static const int dirVY[7] = { 0,   75,  200, 256, 200,  75, 0 };
-static const int dirSpr[7] = {
-    SPR_STAND_L, SPR_TRAV_L, SPR_DIAG_L, SPR_DOWN,
-    SPR_DIAG_R, SPR_TRAV_R, SPR_STAND_R
+// per-state rows from the original's table at 0x40a308: vy cap, and the
+// carve ratio - the sideways-speed target is (mul * vy) / 2
+static const int dirVyMax[9]  = { 0,  0,  6, 12, 16, 12,  6, 0, 0 };
+static const int dirVxMul[9]  = { 0,  8,  4,  1,  0,  1,  4, 8, 0 };
+static const int dirSign[9]   = {-1, -1, -1, -1,  0,  1,  1, 1, 1 };
+static const int dirVyFast[9] = { 0,  0, 20, 22, 24, 22, 20, 0, 0 };
+// state->sprite straight from the original's table at 0x40a1ac:
+// moving traverse shows 4/7; standing shows sprite 10 facing left and
+// sprite 11 facing right (state 9 -> 10, state 10 -> 11)
+static const int dirSpr[9] = {
+    SPR_GLIDE_R, SPR_STAND_L, SPR_TRAV_L, SPR_DIAG_L, SPR_DOWN,
+    SPR_DIAG_R, SPR_TRAV_R, SPR_STAND_R, SPR_GLIDE_L
 };
 
 static Obj      g_obj[MAX_OBJ];
@@ -276,7 +310,8 @@ static const char *g_courseName[3] = { "Slalom", "Tree Slalom", "Freestyle" };
 static int      g_tick;
 static int      g_paused;
 static int      g_started;          // stand still until first input
-static int      g_genY;             // world generated down to here
+static int      g_viewW = 640, g_viewH = 480;
+static int      g_mouseMode;        // skier follows the pointer (original style)
 static unsigned g_seed;
 static char     g_banner[128];      // transient message line
 static int      g_bannerT;
@@ -285,7 +320,8 @@ static HighScore g_hs[3][5];        // top-5 tables, persisted to scores.txt
 static char     g_userName[24];
 static char     g_scorePath[600];
 static int      g_hsShow;           // 0 hidden, 1..3 = course+1 (H key)
-static int      g_hsTimer;          // auto-show after a course finish
+static int      g_hsTimer;          // course-finish table display
+static int      g_results;          // game frozen on results, key resumes
 static int      g_hsCourse;         // which table the finish concerned
 static int      g_hsRank = -1;      // row you just claimed, -1 if none
 
@@ -363,6 +399,7 @@ static const unsigned char g_font[][7] = {
 //---------------------------------------------------------------------------
 
 static void keyDown(SDL_Keycode k);     // getup replays a buffered key
+static int  objSprite(Obj *o);          // spawn budget weighs sprite areas
 
 //---------------------------------------------------------------------------
 //-------------------------- Local functions --------------------------------
@@ -410,110 +447,255 @@ static void fmtTime(char *out, size_t n, int ms)
 }
 
 //-------------------------- World generation -------------------------------
+// Modeled on the original exe's spawner: one object at a time appears just
+// off-screen, its type chosen by which region the spot falls in, and the
+// total object count is capped in proportion to how far you have descended
+// (so the mountain top is sparse and the slope fills in as you go).
 
-static int inCourseStrip(int x)
+static Region regionAt(int x, int y)
 {
-    return (x > -1500 && x < -500) || (x > -400 && x < 400) || (x > 420 && x < 1100);
+    if (y < COURSE_TOP) return RG_OPEN;
+    if (x >= SLALOM_L && x <= SLALOM_R && y <= SLALOM_END) return RG_SLALOM;
+    if (x >= FREE_L   && x <= FREE_R   && y <= LONG_END)   return RG_FREE;
+    if (x >= TREE_L   && x <= TREE_R   && y <= LONG_END)   return RG_TREE;
+    return RG_OPEN;
 }
 
+static void spawnTree(int x, int y)     // original mix: rnd(8)
+{
+    int r = rndn(8);
+    if (r == 0)      addStatic(SPR_TREE_DEAD, x, y);
+    else if (r == 1) addStatic(SPR_TREE_BIG, x, y);
+    else if (rndn(20) == 0) {           // a few trees blink (christmas!)
+        Obj *o = newObj(); memset(o, 0, sizeof *o);
+        o->type = T_TREE_BLINK; o->x = x; o->y = y;
+    }
+    else             addStatic(SPR_TREE, x, y);
+}
+
+static void spawnRock(int x, int y)     // original mix: rnd(4)
+{
+    addStatic(rndn(4) == 0 ? SPR_STUMP : SPR_ROCK, x, y);
+}
+
+static void spawnBump(int x, int y)     // original mix: rnd(3)
+{
+    addTyped(rndn(3) == 0 ? T_BUMP_L : T_BUMP_S, x, y, 0);
+}
+
+static void spawnNpc(int which, int x, int y)
+{
+    Obj *o = newObj(); memset(o, 0, sizeof *o);
+    switch (which) {
+    case 0:                             // other skiers (the common one)
+        o->type = T_NOVICE;
+        o->vx = (rndn(2) ? 1 : -1) * FX;
+        break;
+    case 1:                             // snowboarder
+        o->type = T_BOARDER;
+        o->vx = (rndn(2) ? 1 : -1) * FX;
+        break;
+    default:                            // dog trots across the slope
+        o->type = T_DOG;
+        o->vx = (rndn(2) ? 1 : -1) * (2 + rndn(2)) * FX;
+        break;
+    }
+    o->x = x; o->y = y;
+}
+
+// The original's budget: every object weighs its sprite's pixel area
+// (w*h, sprite record field +0xe), and the sum of weights inside the
+// view rect expanded by 120 px must stay under (expW*expH)>>K, with
+// K = 5 open slope, 4 courses, 6 slalom strip.
+static int objWeight(Obj *o)
+{
+    if (o->type == T_STARTLINE || o->type == T_FINISHLINE) return 0;
+    int spr = objSprite(o);
+    if (spr <= 0 || spr >= SPR_MAX) return 0;
+    return g_texW[spr] * g_texH[spr];
+}
+
+static int weightInView(int camX, int camY)
+{
+    int sum = 0;
+    for (int i = 0; i < g_nobj; i++) {
+        Obj *o = &g_obj[i];
+        if (o->type == T_NONE || o->keep) continue;   // furniture is free
+        if (o->x < camX - 120 || o->x > camX + g_viewW + 120) continue;
+        if (o->y < camY - 120 || o->y > camY + g_viewH + 120) continue;
+        sum += objWeight(o);
+    }
+    return sum;
+}
+
+// one spawn attempt at (x,y); type odds per region are the original's tables
+static void spawnAt(int x, int y)
+{
+    if (x > -192 && x < -64) return;            // keep the lift line clear
+    if (x < -WORLD_XMAX || x > WORLD_XMAX) return;
+    if (y < WORLD_YMIN || y > WORLD_YMAX) return;
+
+    int camX = P.x / FX - g_viewW / 2;
+    int camY = P.y / FX - g_viewH / 3;
+    int area = (g_viewW + 240) * (g_viewH + 240);
+    int used = weightInView(camX, camY);
+
+    switch (regionAt(x, y)) {
+    case RG_SLALOM:                             // ice patches only, sparse
+        if (used > (area >> 6)) return;
+        addTyped(T_MOGULS, x, y, 0);
+        break;
+    case RG_FREE: {                             // rnd(100) table
+        if (used > (area >> 4)) return;
+        int r = rndn(100);
+        if      (r <  2) spawnNpc(0, x, y);
+        else if (r < 20) spawnTree(x, y);
+        else if (r < 50) spawnBump(x, y);
+        else if (r < 60) addTyped(T_MOGULS, x, y, 0);
+        else if (r < 80) spawnRock(x, y);
+        else             addTyped(T_RAMP, x, y, 0);
+        break; }
+    case RG_TREE:                               // dense trees, rare dog
+        if (used > (area >> 4)) return;
+        if (rndn(64) == 0) spawnNpc(2, x, y);
+        else               spawnTree(x, y);
+        break;
+    default: {                                  // open slope, rnd(1000) table
+        if (used > (area >> 5)) return;
+        int r = rndn(1000);
+        if      (r <  50) spawnNpc(0, x, y);
+        else if (r < 500) spawnTree(x, y);
+        else if (r < 700) spawnBump(x, y);
+        else if (r < 750) addTyped(T_MOGULS, x, y, 0);
+        else if (r < 950) spawnRock(x, y);
+        else if (r < 970) addTyped(T_RAMP, x, y, 0);
+        else if (r < 990) spawnNpc(1, x, y);
+        else if (r < 995) addStatic(SPR_SNOWMAN, x, y);
+        else              addStatic(SPR_MUSHROOM, x, y);
+        break; }
+    }
+}
+
+// The original spawns one object per 60 px of camera travel, on the edge
+// being moved toward, 60 px outside the view; everything drifting more
+// than 120 px outside the view is culled (and its weight freed).
+static int g_prevCamX, g_prevCamY, g_accX, g_accY;
+
+static void worldTick(void)
+{
+    int camX = P.x / FX - g_viewW / 2;
+    int camY = P.y / FX - g_viewH / 3;
+
+    // cull outside the expanded view rect
+    int w = 0;
+    for (int i = 0; i < g_nobj; i++) {
+        Obj *o = &g_obj[i];
+        if (o->type == T_NONE) continue;
+        if (!o->keep &&
+            (o->x < camX - 180 || o->x > camX + g_viewW + 180 ||
+             o->y < camY - 180 || o->y > camY + g_viewH + 180))
+            continue;
+        if (w != i) g_obj[w] = *o;
+        w++;
+    }
+    g_nobj = w;
+
+    g_accX += camX - g_prevCamX;
+    g_accY += camY - g_prevCamY;
+    g_prevCamX = camX; g_prevCamY = camY;
+
+    while (g_accY > 60)  { g_accY -= 60;
+        spawnAt(camX - 120 + rndn(g_viewW + 240), camY + g_viewH + 60); }
+    while (g_accY < -60) { g_accY += 60;
+        spawnAt(camX - 120 + rndn(g_viewW + 240), camY - 60); }
+    while (g_accX > 60)  { g_accX -= 60;
+        spawnAt(camX + g_viewW + 60, camY - 120 + rndn(g_viewH + 240)); }
+    while (g_accX < -60) { g_accX += 60;
+        spawnAt(camX - 60, camY - 120 + rndn(g_viewH + 240)); }
+
+    // and once in a blue moon, the kid on the sled zooms in from above
+    if (rndn(666) == 0) {
+        Obj *o = newObj(); memset(o, 0, sizeof *o);
+        o->type = T_SLED;
+        o->x = camX + rndn(g_viewW);
+        o->y = camY - 60;
+    }
+}
+
+//--------------------------- Fixed layout -----------------------------------
+
+static void addFixed(int spr, int x, int y)
+{
+    Obj *o = newObj();
+    memset(o, 0, sizeof *o);
+    o->type = T_STATIC; o->spr = spr; o->x = x; o->y = y; o->keep = 1;
+}
+
+// The fixed layout below is copied from the original's init routine at
+// 0x404b50: every coordinate is the binary's own constant.
 static void layoutCourses(void)
 {
     int y, i;
+    int viewL = P.x / FX - g_viewW / 2, viewT = P.y / FX - g_viewH / 3;
+    int viewR = viewL + g_viewW, viewB = viewT + g_viewH;
 
-    // welcome area
-    addStatic(SPR_LOGO,       150,  60);
-    addStatic(SPR_VERSION,    160,  95);
-    addStatic(SPR_SIGN_NUMPAD, -420, 110);
-    addStatic(SPR_SIGN_KEYS,   480, 110);
-    addStatic(SPR_SIGN_SLALOM, -1000, 190);
-    addStatic(SPR_SIGN_TREE,   -100, 190);
-    addStatic(SPR_SIGN_FREE,    750, 190);
-    addStatic(SPR_SNOWMAN,     -650, 60);
+    // welcome furniture is placed relative to the initial view
+    addFixed(SPR_LOGO,        viewL + 165, viewT + 150);
+    addFixed(SPR_VERSION,     viewL + 250, viewT + 160);
+    addFixed(SPR_SIGN_NUMPAD, -90,         viewT + 165);
+    addFixed(SPR_SIGN_KEYS,     8,         viewT + 165);
 
-    // start / finish lines with banners
-    static const int cx[3] = { -1000, 0, 750 };
+    // course signs: view-relative with the original's clamps
+    {
+        int sy = viewB - 60; if (sy > 520) sy = 520;
+        int sx = viewL + 60; if (sx < -320) sx = -320;
+        addFixed(SPR_SIGN_SLALOM, sx, sy);
+        addFixed(SPR_SIGN_FREE, 0, sy);
+        sx = viewR - 60; if (sx > 320) sx = 320;
+        addFixed(SPR_SIGN_TREE, sx, sy);
+    }
+
+    // start banners at the strip edges, y = 640; finish pairs at the ends
+    static const int cl[3]  = { SLALOM_L, TREE_L, FREE_L };
+    static const int cr[3]  = { SLALOM_R, TREE_R, FREE_R };
+    static const int end[3] = { SLALOM_END, LONG_END, LONG_END };
     for (i = 0; i < 3; i++) {
-        addStatic(SPR_START_L, cx[i] - 60, COURSE_TOP);
-        addStatic(SPR_START_R, cx[i] + 60, COURSE_TOP);
-        addTyped(T_STARTLINE, cx[i], COURSE_TOP, i);
-        addStatic(SPR_FINISH_L, cx[i] - 60, COURSE_TOP + COURSE_LEN);
-        addStatic(SPR_FINISH_R, cx[i] + 60, COURSE_TOP + COURSE_LEN);
-        addTyped(T_FINISHLINE, cx[i], COURSE_TOP + COURSE_LEN, i);
-    }
-
-    // slalom: alternating gates
-    for (y = COURSE_TOP + 200, i = 0; y < COURSE_TOP + COURSE_LEN - 100; y += 190, i++) {
-        int gx = -1000 + ((i & 1) ? 160 : -160) + rndn(60) - 30;
-        addTyped(T_GATE, gx, y, 28);
-        addStatic((i & 1) ? SPR_ARROW_L : SPR_ARROW_R, gx + ((i & 1) ? -90 : 90), y - 40);
-    }
-
-    // tree slalom: gates made of pin trees
-    for (y = COURSE_TOP + 200, i = 0; y < COURSE_TOP + COURSE_LEN - 100; y += 170, i++) {
-        int gx = ((i & 1) ? 140 : -140) + rndn(80) - 40;
-        addStatic(SPR_TREE, gx - 34, y);
-        addStatic(SPR_TREE, gx + 34, y);
-        if (i % 3 == 2) addStatic(SPR_TREE_BIG, gx + ((i & 1) ? -160 : 160), y + 40);
-    }
-
-    // freestyle: mogul field with ramps
-    for (y = COURSE_TOP + 160; y < COURSE_TOP + COURSE_LEN - 100; y += 56) {
-        int n = 3 + rndn(3);
-        for (i = 0; i < n; i++) {
-            int gx = 520 + rndn(480);
-            int r = rndn(10);
-            if (r < 5)      addTyped(T_BUMP_L, gx, y + rndn(30), 0);
-            else if (r < 8) addTyped(T_BUMP_S, gx, y + rndn(30), 0);
-            else            addTyped(T_RAMP,  gx, y + rndn(30), 0);
-        }
-    }
-
-    // chairlift: towers all the way down, moving chairs drawn procedurally
-    for (y = 100; y < COURSE_TOP + COURSE_LEN + 4000; y += 350)
-        addTyped(T_TOWER, LIFT_X, y, 0);
-}
-
-// random open-slope content for one horizontal band [y0, y0+GEN_BAND)
-static void genBand(int y0)
-{
-    int n = 6 + rndn(6);
-    while (n--) {
-        int x = rndn(WORLD_HALF_W * 2) - WORLD_HALF_W;
-        int y = y0 + rndn(GEN_BAND);
-        if (y < COURSE_TOP + COURSE_LEN + 60 && inCourseStrip(x)) continue;
-        if (abs(x - LIFT_X) < 40) continue;
-        int r = rndn(100);
-        if      (r < 26) addStatic(SPR_TREE, x, y);
-        else if (r < 34) addStatic(SPR_TREE_BIG, x, y);
-        else if (r < 44) addStatic(SPR_TREE_DEAD, x, y);
-        else if (r < 52) addStatic(SPR_ROCK, x, y);
-        else if (r < 58) addStatic(SPR_STUMP, x, y);
-        else if (r < 70) addTyped(T_BUMP_S, x, y, 0);
-        else if (r < 80) addTyped(T_BUMP_L, x, y, 0);
-        else if (r < 86) addTyped(T_RAMP, x, y, 0);
-        else if (r < 89) addTyped(T_SLICK, x, y, 0);
-        else if (r < 92) addTyped(T_CRUD, x, y, 0);
-        else if (r < 95) { Obj *o = newObj(); memset(o, 0, sizeof *o);
-                           o->type = T_TREE_BLINK; o->x = x; o->y = y; }
-        else if (r < 97) addStatic(SPR_MUSHROOM, x, y);
-        else             addStatic(SPR_SNOWMAN, x, y);
-    }
-    // critters wander in occasionally
-    if (rndn(100) < 34) {
-        int fromLeft = rndn(2);
+        addFixed(SPR_START_L, cl[i], COURSE_TOP);
+        addFixed(SPR_START_R, cr[i], COURSE_TOP);
         Obj *o = newObj(); memset(o, 0, sizeof *o);
-        int r = rndn(100);
-        o->type = (r < 28) ? T_DOG : (r < 55) ? T_NOVICE : (r < 80) ? T_BOARDER : T_SLED;
-        o->x = fromLeft ? -WORLD_HALF_W : WORLD_HALF_W;
-        o->y = y0 + rndn(GEN_BAND);
-        o->vx = (fromLeft ? 1 : -1) * (2 + rndn(2)) * FX;
-        if (o->type != T_DOG) { o->x = rndn(WORLD_HALF_W*2) - WORLD_HALF_W; o->vx = (rndn(2)?1:-1)*FX; }
+        o->type = T_STARTLINE; o->x = (cl[i] + cr[i]) / 2; o->y = COURSE_TOP;
+        o->aux = i; o->keep = 1;
+        addFixed(SPR_FINISH_L, cl[i], end[i]);
+        addFixed(SPR_FINISH_R, cr[i], end[i]);
+        o = newObj(); memset(o, 0, sizeof *o);
+        o->type = T_FINISHLINE; o->x = (cl[i] + cr[i]) / 2; o->y = end[i];
+        o->aux = i; o->keep = 1;
     }
-}
 
-static void ensureWorld(int downToY)
-{
-    while (g_genY < downToY) { genBand(g_genY); g_genY += GEN_BAND; }
+    // slalom gates: single flags you weave between - red < at x=-496,
+    // blue > at x=-400, alternating every 320 px from y=960
+    for (y = 960, i = 1; y < SLALOM_END; y += 320, i = !i) {
+        Obj *o = newObj(); memset(o, 0, sizeof *o);
+        o->type = T_GATE;
+        o->x = i ? -496 : -400;
+        o->y = y;
+        o->aux = i;             // 1 = pass left of it, 0 = pass right
+        o->keep = 1;
+    }
+
+    // tree slalom gates: alternating flags at x=400/432 every 400 px,
+    // plus one random tree per segment down the middle
+    for (y = 1040, i = 1; y < LONG_END; y += 400, i = !i) {
+        addFixed(i ? SPR_ARROW_L : SPR_ARROW_R, i ? 432 : 400, y);
+        spawnTree(400 + rndn(32), y + rndn(400));
+        g_obj[g_nobj - 1].keep = 1;
+    }
+
+    // chairlift towers
+    for (y = LIFT_TOP, i = 0; y <= LIFT_BOTTOM; y += 2048, i++) {
+        Obj *o = newObj(); memset(o, 0, sizeof *o);
+        o->type = T_TOWER; o->x = LIFT_X; o->y = y; o->keep = 1;
+    }
 }
 
 //------------------ High scores (text file in pref dir) ---------------------
@@ -587,59 +769,75 @@ static void gameReset(void)
     g_paused = 0;
     g_started = 0;
     g_banner[0] = 0; g_bannerT = 0;
-    g_hsShow = 0; g_hsTimer = 0; g_hsRank = -1;
+    g_hsShow = 0; g_hsTimer = 0; g_hsRank = -1; g_results = 0;
     g_seed = SDL_GetTicks() | 1;
-    P.x = 0; P.y = 0; P.dir = DIR_DOWN; P.state = P_SKI;
+    // the original's skier starts at (0,0) standing, facing fully left
+    P.x = 0; P.y = 0; P.dir = 0; P.state = P_SKI;
     Y.nextAtM = YETI_AT_M;
-    g_genY = -600;
+    g_prevCamX = -g_viewW / 2; g_prevCamY = -g_viewH / 3;
+    g_accX = 0; g_accY = 0;
     layoutCourses();
-    ensureWorld(1200);
+    // like the original, the slope starts clean - the world streams in
+    // from the screen edges as soon as you move
 }
 
 //---------------------------- Collision ------------------------------------
 
-static void startCrash(int hard)
+// the original's crash (state 11): halve vy, then slide tangled while
+// both velocities decay 1 px/frame; when stopped, sit and wait for a key
+static void startCrash(void)
 {
-    if (P.state == P_CRASH || P.state == P_GETUP) return;
-    if (hard) addStatic(SPR_OUCH, P.x / FX + 20, P.y / FX - 10);
+    if (P.state == P_CRASH || P.state == P_SIT || P.state == P_GETUP) return;
     P.state = P_CRASH;
-    P.timer = hard ? 34 : 22;
-    P.v = 0; P.z = 0; P.vz = 0; P.flipping = 0;
+    P.vy /= 2;
+    P.z = 0; P.vz = 0; P.flipping = 0;
     if (P.style > 0) P.style -= P.style / 8;   // crashing costs style
 }
 
-static void launch(int power)
+static void launch(int power, int pose)
 {
     P.state = P_AIR;
     P.z = 1; P.vz = power;
+    P.airPose = pose;
     P.airTicks = 0; P.flips = 0; P.flipping = 0;
+}
+
+// full sprite-rect intersection, like the original's collision routine:
+// player box is his sprite (16x32 at the feet), object box is its sprite
+static int hitTest(Obj *o)
+{
+    int spr = objSprite(o);
+    if (spr <= 0 || spr >= SPR_MAX) return 0;
+    int px = P.x / FX, py = P.y / FX;
+    int ow = g_texW[spr] / 2, oh = g_texH[spr];
+    return px + 8 > o->x - ow && px - 8 < o->x + ow &&
+           py > o->y - oh && py - 32 < o->y;
 }
 
 // player vs object, called only when on the ground
 static void hitObject(Obj *o)
 {
-    int px = P.x / FX, py = P.y / FX;
-    int dx = px - o->x, dy = py - o->y;
+    if (!hitTest(o)) return;
 
     switch (o->type) {
     case T_STATIC:
         switch (o->spr) {
         case SPR_TREE: case SPR_TREE_BIG:
-            if (abs(dx) < 12 && dy > -6 && dy < 6)
-                startCrash(P.v > VMAX - FX);
+            startCrash();
             break;
         case SPR_TREE_DEAD:
-            if (abs(dx) < 10 && dy > -6 && dy < 6) {
-                // fast hit on a dead tree sets it on fire (easter egg kept)
-                if (P.v >= VMAX - FX) { o->type = T_FIRE; o->frame = 0; }
-                startCrash(1);
-            }
+            // fast hit on a dead tree sets it on fire (easter egg kept)
+            if (P.vy >= 14) { o->type = T_FIRE; o->frame = 0; }
+            startCrash();
             break;
         case SPR_ROCK: case SPR_STUMP: case SPR_SNOWMAN:
-            if (abs(dx) < 12 && dy > -5 && dy < 7) startCrash(0);
+            startCrash();
+            break;
+        case SPR_YSNOW:
+            P.vy /= 2;                          // slush drags, like original
             break;
         case SPR_MUSHROOM:
-            if (abs(dx) < 8 && abs(dy) < 6 && o->state == 0) {
+            if (o->state == 0) {
                 o->state = 1; P.style += 50; say("Magic mushroom! +50 style");
             }
             break;
@@ -647,39 +845,42 @@ static void hitObject(Obj *o)
         }
         break;
     case T_TREE_BLINK:
-        if (abs(dx) < 12 && dy > -6 && dy < 6) startCrash(0);
-        break;
     case T_FIRE:
-        if (abs(dx) < 12 && dy > -6 && dy < 6) startCrash(1);
-        break;
     case T_TOWER:
-        if (abs(dx) < 10 && dy > -6 && dy < 6) startCrash(1);
+        startCrash();
+        break;
+    case T_MOGULS:
+        // the bumpy patch: each touch halves your speed with a rattling
+        // little spread-eagle hop - crossing one costs most of your pace
+        if (P.vy > 4) {
+            P.vy /= 2;
+            launch(2 * FX, SPR_STAR);
+        }
         break;
     case T_BUMP_S:
-        if (abs(dx) < 10 && abs(dy) < 5 && P.v > 2*FX) launch(3*FX/2);
+        if (P.vy > 3) { P.vy -= 2; launch(2 * FX, SPR_STAR); }
         break;
     case T_BUMP_L:
-        if (abs(dx) < 14 && abs(dy) < 6 && P.v > 2*FX) launch(5*FX/2);
-        break;
     case T_RAMP:
-        if (abs(dx) < 16 && abs(dy) < 6 && P.v > 2*FX) {
-            launch(3*FX + P.v / 3);
-            P.style += 5;
+        // launch height proportional to speed, speed kept through the air
+        if (P.vy > 0) {
+            launch(P.vy * FX / 3, o->type == T_RAMP ? SPR_AIR : SPR_STAR);
+            if (o->type == T_RAMP) P.style += 5;
         }
         break;
     case T_DOG:
-        if (abs(dx) < 10 && abs(dy) < 6 && o->state == 0) {
+        if (o->state == 0) {
             o->state = 1; o->frame = 0;             // dog sits, WOOF
             addStatic(SPR_YSNOW, o->x + 10, o->y + 4);
-            startCrash(0);
+            startCrash();
         }
         break;
     case T_NOVICE:
     case T_BOARDER:
     case T_SLED:
-        if (abs(dx) < 10 && abs(dy) < 6 && o->state == 0) {
+        if (o->state == 0) {
             o->state = 1;
-            startCrash(0);
+            startCrash();
         }
         break;
     case T_GATE:
@@ -696,10 +897,14 @@ static void courseCross(Obj *o, int oldPy, int newPy)
     int c;
     if (oldPy >= o->y || newPy < o->y) return;   // must cross the line downward
 
+    static const int courseHalfW[3] = {
+        (SLALOM_R - SLALOM_L) / 2, (TREE_R - TREE_L) / 2, (FREE_R - FREE_L) / 2
+    };
+
     switch (o->type) {
     case T_STARTLINE:
         c = o->aux;
-        if (abs(P.x / FX - o->x) < 110 && g_course[c].active == 0) {
+        if (abs(P.x / FX - o->x) <= courseHalfW[c] && g_course[c].active == 0) {
             g_course[c].active = 1;
             g_course[c].startTick = g_tick;
             g_course[c].missed = 0;
@@ -709,7 +914,7 @@ static void courseCross(Obj *o, int oldPy, int newPy)
         break;
     case T_FINISHLINE:
         c = o->aux;
-        if (g_course[c].active == 1) {
+        if (abs(P.x / FX - o->x) <= courseHalfW[c] && g_course[c].active == 1) {
             g_course[c].active = 2;
             g_course[c].endTick = g_tick;
             int ms = (g_course[c].endTick - g_course[c].startTick) * TICK_MS
@@ -717,7 +922,8 @@ static void courseCross(Obj *o, int oldPy, int newPy)
             int val = (c == 2) ? (int)(P.style - g_course[c].styleStart) : ms;
             g_hsRank = hsInsert(c, val);
             g_hsCourse = c;
-            g_hsTimer = 150;                 // show the table for ~6 s
+            g_hsTimer = 150;
+            g_results = 1;                   // freeze on results, key resumes
             if (c == 2)
                 say(g_hsRank == 0 ? "Freestyle: %d points - NEW RECORD!"
                                   : "Freestyle: %d points", val);
@@ -729,8 +935,10 @@ static void courseCross(Obj *o, int oldPy, int newPy)
         }
         break;
     case T_GATE:
+        // single flag: aux=1 pass to its left (red <), aux=0 to its right
         if (g_course[0].active == 1 && o->state == 0) {
-            o->state = (abs(P.x / FX - o->x) <= o->aux) ? 1 : 2;
+            int px = P.x / FX;
+            o->state = (o->aux ? px < o->x : px > o->x) ? 1 : 2;
             if (o->state == 2) { g_course[0].missed++; say("Missed gate! +5s"); }
         }
         break;
@@ -746,8 +954,15 @@ static void tickPlayer(void)
 
     switch (P.state) {
     case P_CRASH:
-        if (--P.timer <= 0) { P.state = P_GETUP; P.timer = 14; }
+        // slide tangled: velocities decay by 1 px/frame (original state 11)
+        P.x += P.vx * FX;
+        P.y += P.vy * FX;
+        if (P.vx > 0) P.vx--; else if (P.vx < 0) P.vx++;
+        if (P.vy > 0) P.vy--; else if (P.vy < 0) P.vy++;
+        if (!P.vx && !P.vy) P.state = P_SIT;
         break;
+    case P_SIT:
+        break;                          // waiting for a key to get up
     case P_GETUP:
         if (--P.timer <= 0) {
             P.state = P_SKI;
@@ -764,7 +979,7 @@ static void tickPlayer(void)
         break;
     case P_WALKUP:
         P.y -= 3 * FX / 2;
-        P.v = 0;
+        P.vx = 0; P.vy = 0;
         if (!g_keys[SDL_SCANCODE_UP] && !g_keys[SDL_SCANCODE_KP_8])
             P.state = P_SKI;
         break;
@@ -775,13 +990,13 @@ static void tickPlayer(void)
             P.flipping++;
             if (P.flipping >= 9) { P.flipping = 1; P.flips++; }
         }
-        P.x += (P.v * dirVX[P.dir]) / 256;
-        P.y += (P.v * dirVY[P.dir]) / 256;
+        P.x += P.vx * FX;               // carry momentum through the air
+        P.y += P.vy * FX;
         if (P.z <= 0) {
             P.z = 0;
             int landedMidFlip = (P.flipping > 3 && P.flipping < 7);
             long gained = P.airTicks / 2 + P.flips * 25;
-            if (landedMidFlip) startCrash(0);
+            if (landedMidFlip) startCrash();
             else {
                 P.style += gained;
                 if (P.flips > 0) say("%d flip%s! +%ld style", P.flips, P.flips > 1 ? "s" : "", gained);
@@ -793,42 +1008,46 @@ static void tickPlayer(void)
         if (!g_started) break;                        // waiting at the top
         // fast mode
         P.fast = g_keys[SDL_SCANCODE_F] ? 1 : 0;
-        int vmax = P.fast ? VMAX_FAST : VMAX;
 
-        // what's under the skis?
-        int onCrud = 0;
-        P.onIce = 0;
+        // mouse steering: the skier heads toward the pointer, like the
+        // original - active after any mouse input, until a key is pressed
+        if (g_mouseMode) {
+            int mx, my;
+            SDL_GetMouseState(&mx, &my);
+            int dx = mx - g_viewW / 2;
+            int dy = my - g_viewH / 3;
+            int adx = abs(dx);
+            if (dy < -16)                 P.dir = (dx < 0) ? 0 : DIR_MAX;
+            else if (adx < 14 || adx * 3 < dy)  P.dir = DIR_DOWN;
+            else if (dy > 16 && adx < dy)       P.dir = (dx < 0) ? 3 : 5;
+            else if (dy > 16 && adx < dy * 3)   P.dir = (dx < 0) ? 2 : 6;
+            else                          P.dir = (dx < 0) ? 1 : 7;
+        }
+
+        // the original's integration, transcribed from 0x403430:
+        // vy climbs +1/frame to the state cap, brakes -2/frame above it;
+        // the sideways target is (mul*vy)/2 along the facing - reached at
+        // +1/frame, shed at -2/frame. When vy is gone the target is zero
+        // and the slide bleeds off.
         {
-            int px0 = P.x / FX, py0 = P.y / FX;
-            for (int i = 0; i < g_nobj; i++) {
-                Obj *o = &g_obj[i];
-                if (o->type == T_SLICK) {
-                    if (abs(px0 - o->x) < 50 && abs(py0 - (o->y - 15)) < 16) P.onIce = 1;
-                } else if (o->type == T_CRUD) {
-                    if (abs(px0 - o->x) < 32 && py0 > o->y - 31 && py0 < o->y + 2) onCrud = 1;
-                }
-            }
+            int vyt = P.fast ? dirVyFast[P.dir] : dirVyMax[P.dir];
+            if (P.vy > vyt) { P.vy -= 2; if (P.vy < vyt) P.vy = vyt; }
+            else if (P.vy < vyt) P.vy++;
+
+            int s = dirSign[P.dir];
+            if (s == 0) s = (P.vx < 0) ? -1 : 1;
+            int mag = s * P.vx;
+            int tgt = dirVxMul[P.dir] * (P.vy > 0 ? P.vy : 0) / 2;
+            if (mag > tgt) { mag -= 2; if (mag < tgt) mag = tgt; }
+            else if (mag < tgt) mag++;
+            P.vx = s * mag;
         }
 
-        // acceleration depends on how downhill we point
-        int a = (dirVY[P.dir] * ACCEL) / 256 - FX / 8;
-        if (P.fast) a = a * 2 + FX / 8;
-        P.v += a;
-        if (!P.onIce && (P.dir == 0 || P.dir == DIR_MAX)) P.v -= FX; // dug-in edges
-        if (P.onIce) P.v += FX / 2;                   // ice: pure slide
-        if (P.v < 0) P.v = 0;
-        if (P.v > vmax) P.v = vmax;
-        if (P.onIce && P.v < 3 * FX && dirVY[P.dir] > 100) P.v = 3 * FX;
-        if (onCrud && P.v > 4 * FX) {                 // chewed-up snow drags
-            P.v -= 2 * FX;
-            if (P.v < 4 * FX) P.v = 4 * FX;
-        }
-
-        P.x += (P.v * dirVX[P.dir]) / 256;
-        P.y += (P.v * dirVY[P.dir]) / 256;
+        P.x += P.vx * FX;
+        P.y += P.vy * FX;
 
         // ski tracks
-        if (P.v > 0) {
+        if (P.vx || P.vy) {
             g_track[g_trackHead].x = P.x / FX;
             g_track[g_trackHead].y = P.y / FX;
             g_trackHead = (g_trackHead + 1) % MAX_TRACK;
@@ -836,31 +1055,29 @@ static void tickPlayer(void)
         break; }
     }
 
-    if (P.x < -WORLD_HALF_W * FX) P.x = -WORLD_HALF_W * FX;
-    if (P.x >  WORLD_HALF_W * FX) P.x =  WORLD_HALF_W * FX;
-    if (P.y < -800 * FX) P.y = -800 * FX;
+    // world walls, straight from the original's boundary objects
+    if (P.x < -WORLD_XMAX * FX) P.x = -WORLD_XMAX * FX;
+    if (P.x >  WORLD_XMAX * FX) P.x =  WORLD_XMAX * FX;
+    if (P.y < WORLD_YMIN * FX) P.y = WORLD_YMIN * FX;
+    if (P.y > WORLD_YMAX * FX) P.y = WORLD_YMAX * FX;
 
     // collisions + line crossings; grace only burns while moving, so
     // standing on the obstacle you crashed into never strands you
-    if (P.invuln > 0 && (P.v > 0 || P.state == P_AIR)) P.invuln--;
+    if (P.invuln > 0 && (P.vx || P.vy || P.state == P_AIR)) P.invuln--;
     int newPy = P.y / FX;
     if (P.state == P_SKI) {
         int px = P.x / FX;
         for (int i = 0; i < g_nobj; i++) {
             Obj *o = &g_obj[i];
             if (o->type == T_NONE) continue;
-            if (o->y < newPy - 40 || o->y > newPy + 40) {
-                // still check line triggers which can be crossed quickly
-                if ((o->type == T_STARTLINE || o->type == T_FINISHLINE || o->type == T_GATE))
-                    courseCross(o, oldPy, newPy);
-                continue;
-            }
             if (o->type == T_STARTLINE || o->type == T_FINISHLINE || o->type == T_GATE) {
                 courseCross(o, oldPy, newPy);
                 continue;
             }
-            if (abs(o->x - px) > 60) continue;
-            if (P.invuln > 0 || P.v == 0) continue;  // grace period / standing
+            // scan window covers the tallest sprite plus one frame of travel
+            if (o->y < newPy - 40 || o->y > newPy + 96) continue;
+            if (abs(o->x - px) > 80) continue;
+            if (P.invuln > 0 || (!P.vx && !P.vy)) continue; // grace / standing
             hitObject(o);
             if (P.state != P_SKI) break;
         }
@@ -877,12 +1094,17 @@ static void tickCritters(void)
 {
     for (int i = 0; i < g_nobj; i++) {
         Obj *o = &g_obj[i];
+        // the OUCH decal is transient, like the original's
+        if (o->type == T_STATIC && o->spr == SPR_OUCH && ++o->frame > 40) {
+            o->type = T_NONE;
+            continue;
+        }
         switch (o->type) {
         case T_DOG:
             if (o->state) { o->frame++; break; }       // sitting, woofing
             o->x += o->vx / FX;
             o->frame++;
-            if (abs(o->x) > WORLD_HALF_W + 100) o->type = T_NONE;
+            if (abs(o->x) > WORLD_XMAX) o->type = T_NONE;
             break;
         case T_NOVICE:
             if (o->state) break;                        // crashed
@@ -946,7 +1168,7 @@ static void tickYeti(void)
         double len = sqrt((double)dx * dx + (double)dy * dy);
         if (len < 1) len = 1;
         // rubber-band: sprint when far so he arrives on screen, then stalk
-        int spd = (len > 300 * FX) ? VMAX_FAST - FX / 2 : YETI_SPEED;
+        int spd = ((len > 300 * FX) ? 22 : YETI_SPEED) * FX;
         Y.x += (int)(dx / len * spd);
         Y.y += (int)(dy / len * spd);
         Y.timer++;
@@ -988,7 +1210,7 @@ static void gameTick(void)
     tickPlayer();
     tickCritters();
     tickYeti();
-    ensureWorld(P.y / FX + 1400);
+    worldTick();
 }
 
 //------------------------------- Input --------------------------------------
@@ -996,6 +1218,7 @@ static void gameTick(void)
 static void keyDown(SDL_Keycode k)
 {
     if (k == SDLK_F2) { gameReset(); return; }
+    if (g_results) { g_results = 0; g_hsTimer = 0; return; }
     if (k == SDLK_F3) { g_paused = !g_paused; return; }
     if (k == SDLK_h)  { g_hsShow = (g_hsShow + 1) % 4; g_hsTimer = 0; return; }
     if (g_paused || P.state == P_EATEN) return;
@@ -1007,33 +1230,30 @@ static void keyDown(SDL_Keycode k)
         }
         return;
     }
+    if (P.state == P_SIT) { P.state = P_GETUP; P.timer = 14; return; }
     if (P.state == P_CRASH || P.state == P_GETUP) { P.pendingKey = k; return; }
     if (P.state != P_SKI && P.state != P_WALKUP) return;
-    if (P.onIce) return;                     // no edge grip on the slick
+    g_mouseMode = 0;                         // keyboard takes over
+
+    // standing still: arrows sidestep, so you can scoot along the slope
+    if ((P.dir == 0 || P.dir == DIR_MAX) && !P.vx && !P.vy) {
+        if (k == SDLK_LEFT || k == SDLK_KP_4)  { P.x -= 8 * FX; P.dir = 0; return; }
+        if (k == SDLK_RIGHT || k == SDLK_KP_6) { P.x += 8 * FX; P.dir = DIR_MAX; return; }
+    }
 
     switch (k) {
     case SDLK_LEFT:  case SDLK_KP_4: if (P.dir > 0) P.dir--; break;
     case SDLK_RIGHT: case SDLK_KP_6: if (P.dir < DIR_MAX) P.dir++; break;
     case SDLK_DOWN:  case SDLK_KP_2: P.dir = DIR_DOWN; break;
     case SDLK_UP:    case SDLK_KP_8: P.state = P_WALKUP; break;
-    case SDLK_KP_1: P.dir = 2; break;     // diagonal left
-    case SDLK_KP_3: P.dir = 4; break;     // diagonal right
+    case SDLK_KP_1: P.dir = 2; break;     // steep left
+    case SDLK_KP_3: P.dir = 6; break;     // steep right
     case SDLK_KP_7: P.dir = 0; break;     // stop left
     case SDLK_KP_9: P.dir = DIR_MAX; break;
     case SDLK_KP_5: P.dir = (P.dir < DIR_DOWN) ? 0 : DIR_MAX; break; // hockey stop
     default: break;
     }
     if (P.state == P_WALKUP && k != SDLK_UP && k != SDLK_KP_8) P.state = P_SKI;
-}
-
-static void mouseSteer(int mx, int W)
-{
-    if (P.state != P_SKI || P.onIce) return;
-    g_started = 1;
-    int third = W / 3;
-    if (mx < third) { if (P.dir > 0) P.dir--; }
-    else if (mx > 2 * third) { if (P.dir < DIR_MAX) P.dir++; }
-    else P.dir = DIR_DOWN;
 }
 
 //------------------------------- Text ---------------------------------------
@@ -1148,28 +1368,11 @@ static void drawSprite(int id, int cx, int by)   // center-x, bottom-y
     SDL_RenderCopy(g_ren, g_tex[id], NULL, &dst);
 }
 
-static void fillEllipse(int cx, int cy, int rx, int ry,
-                        int fr, int fg, int fb, int lr, int lg, int lb)
-{
-    for (int dy = -ry; dy <= ry; dy++) {
-        double t = 1.0 - (double)dy * dy / ((double)ry * ry);
-        if (t < 0) continue;
-        int half = (int)(rx * sqrt(t));
-        int edge = (dy == -ry || dy == ry);
-        SDL_SetRenderDrawColor(g_ren, (Uint8)(edge?lr:fr), (Uint8)(edge?lg:fg), (Uint8)(edge?lb:fb), 255);
-        SDL_RenderDrawLine(g_ren, cx - half, cy + dy, cx + half, cy + dy);
-        if (!edge) {
-            SDL_SetRenderDrawColor(g_ren, (Uint8)lr, (Uint8)lg, (Uint8)lb, 255);
-            SDL_RenderDrawPoint(g_ren, cx - half, cy + dy);
-            SDL_RenderDrawPoint(g_ren, cx + half, cy + dy);
-        }
-    }
-}
-
 static int playerSprite(void)
 {
     switch (P.state) {
-    case P_CRASH:  return SPR_CRASH;
+    case P_CRASH:  return SPR_OUCH;                 // sliding tangled
+    case P_SIT:    return SPR_CRASH;                // sitting, skis crossed
     case P_GETUP:  return (P.timer / 4) & 1 ? SPR_GETUP1 : SPR_GETUP2;
     case P_WALKUP: return (g_tick / 3) & 1 ? SPR_SKATE1 : SPR_SKATE2;
     case P_EATEN:  return 0;                        // the yeti draws us
@@ -1178,11 +1381,8 @@ static int playerSprite(void)
             static const int f[3] = { SPR_FLIP1, SPR_FLIP2, SPR_FLIP3 };
             return f[((P.flipping - 1) / 3) % 3];
         }
-        return SPR_AIR;
+        return P.airPose ? P.airPose : SPR_AIR;
     default:
-        // leaning traverse looks wrong when barely moving - glide instead
-        if (P.dir == 1 && P.v < 3 * FX) return SPR_GLIDE_L;
-        if (P.dir == 5 && P.v < 3 * FX) return SPR_GLIDE_R;
         return dirSpr[P.dir];
     }
 }
@@ -1245,7 +1445,8 @@ static int objSprite(Obj *o)
                          return f[(o->aux / 3) % 5]; }
         return (o->frame / 5) & 1 ? SPR_BOARD1 : SPR_BOARD2;
     case T_SLED:       return o->state ? SPR_SLED_HIT : SPR_SLED;
-    case T_CRUD:       return SPR_ICE;
+    case T_MOGULS:     return SPR_ICE;
+    case T_GATE:       return o->aux ? SPR_ARROW_L : SPR_ARROW_R;
     default: return 0;
     }
 }
@@ -1276,33 +1477,27 @@ static void paint(int W, int H)
         if (o->type == T_NONE || o->type == T_STARTLINE || o->type == T_FINISHLINE) continue;
         if (o->y < camY - 80 || o->y > camY + H + 80) continue;
         if (o->x < camX - 120 || o->x > camX + W + 120) continue;
-        if (o->type == T_SLICK) {         // slick patch: pale ellipse
-            fillEllipse(o->x - camX, o->y - camY - 15, 50, 15,
-                        214, 226, 244, 176, 194, 222);
-            continue;
-        }
         int spr = objSprite(o);
         if (isDecal(spr)) {
             drawSprite(spr, o->x - camX, o->y - camY);
             continue;
         }
-        if (o->type == T_GATE) {
-            int poleL = o->x - o->aux, poleR = o->x + o->aux;
-            int ok = (o->state != 2);
-            pushDraw(ok ? SPR_GATE_OK : SPR_GATE_BAD, poleL - camX, o->y - camY, o->y);
-            pushDraw(ok ? SPR_GATE_OK : SPR_GATE_BAD, poleR - camX, o->y - camY, o->y);
-            continue;
-        }
         pushDraw(spr, o->x - camX, o->y - camY, o->y);
     }
 
-    // chairlift chairs (procedural: continuous loop moving uphill)
+    // chairlift chairs: two columns like the original - x=-112 going up
+    // at 2 px/frame, x=-144 coming down at 2 px/frame, seeded every 2048
     {
-        int phase = (g_tick * 3) % 260;
-        for (int cy = camY - ((camY + phase) % 260) - 260; cy < camY + H + 260; cy += 260) {
-            int k = (cy / 260) % 3; if (k < 0) k += 3;
-            static const int chair[3] = { SPR_CHAIR_DUO, SPR_CHAIR_EMPTY, SPR_CHAIR_ONE };
-            pushDraw(chair[k], LIFT_X - camX - 10, cy - camY + 40, cy + 40);
+        static const int chair[3] = { SPR_CHAIR_DUO, SPR_CHAIR_EMPTY, SPR_CHAIR_ONE };
+        int phase = (g_tick * 2) % 2048;
+        for (int k = 0; ; k++) {
+            int base = LIFT_TOP + k * 2048;
+            if (base > LIFT_BOTTOM) break;
+            int upY = base - phase, dnY = base + phase;
+            if (upY >= LIFT_TOP && upY >= camY - 80 && upY <= camY + H + 80)
+                pushDraw(chair[k % 3], -112 - camX, upY - camY, upY);
+            if (dnY <= LIFT_BOTTOM && dnY >= camY - 80 && dnY <= camY + H + 80)
+                pushDraw(chair[(k + 1) % 3], -144 - camX, dnY - camY, dnY);
         }
     }
 
@@ -1334,7 +1529,8 @@ static void paint(int W, int H)
         fmtTime(t, sizeof t, runMs);
         drawTextRGB(W - 208,  5, 0, 0, 0, "Time:  %s", t);
         drawTextRGB(W - 208, 23, 0, 0, 0, "Dist:  %dm", py / PIX_PER_M > 0 ? py / PIX_PER_M : 0);
-        drawTextRGB(W - 208, 41, 0, 0, 0, "Speed: %dm/s%s", (P.v / FX) * 25 / PIX_PER_M, P.fast ? " F!" : "");
+        int spd = P.vy > abs(P.vx) ? P.vy : abs(P.vx);
+        drawTextRGB(W - 208, 41, 0, 0, 0, "Speed: %dm/s%s", spd * 25 / PIX_PER_M, P.fast ? " F!" : "");
         drawTextRGB(W - 208, 59, 0, 0, 0, "Style: %ld", P.style);
     }
 
@@ -1438,9 +1634,17 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    // the original sizes its window to the screen: width = min(screen w/h),
+    // height = screen height, centered
+    int winW = 640, winH = 480;
+    SDL_Rect usable;
+    if (SDL_GetDisplayUsableBounds(0, &usable) == 0) {
+        winH = usable.h;
+        winW = usable.w < usable.h ? usable.w : usable.h;
+    }
     g_win = SDL_CreateWindow("SkiFree SDL",
                              SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                             640, 480, SDL_WINDOW_RESIZABLE);
+                             winW, winH, SDL_WINDOW_RESIZABLE);
     g_ren = SDL_CreateRenderer(g_win, -1,
                                SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!g_ren) g_ren = SDL_CreateRenderer(g_win, -1, 0);
@@ -1451,11 +1655,12 @@ int main(int argc, char **argv)
 
     if (!loadSprites()) return 1;
     g_keys = SDL_GetKeyboardState(NULL);
+    SDL_GetRendererOutputSize(g_ren, &g_viewW, &g_viewH);
     scoresInit();
     gameReset();
 
     Uint32 prev = SDL_GetTicks();
-    int acc = 0, running = 1;
+    int acc = 0, running = 1, seenMotion = 0;
     while (running) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
@@ -1466,11 +1671,20 @@ int main(int argc, char **argv)
             case SDL_KEYDOWN:
                 keyDown(e.key.keysym.sym);
                 break;
+            case SDL_MOUSEMOTION:
+                // the first motion event after the window appears is
+                // synthetic (cursor already parked there) - require real
+                // movement before the skier starts chasing the pointer
+                if (g_started && seenMotion &&
+                    (e.motion.xrel || e.motion.yrel))
+                    g_mouseMode = 1;
+                seenMotion = 1;
+                break;
             case SDL_MOUSEBUTTONDOWN:
-                if (e.button.button == SDL_BUTTON_LEFT) {
-                    int W, H;
-                    SDL_GetRendererOutputSize(g_ren, &W, &H);
-                    mouseSteer(e.button.x, W);
+                if (e.button.button == SDL_BUTTON_LEFT && !g_paused &&
+                    P.state != P_EATEN) {
+                    g_mouseMode = 1;
+                    g_started = 1;
                 }
                 break;
             }
@@ -1481,12 +1695,13 @@ int main(int argc, char **argv)
         prev = now;
         if (acc > 250) acc = 250;               // don't spiral after a stall
         while (acc >= TICK_MS) {
-            if (!g_paused) gameTick();
+            if (!g_paused && !g_results) gameTick();
             acc -= TICK_MS;
         }
 
         int W, H;
         SDL_GetRendererOutputSize(g_ren, &W, &H);
+        g_viewW = W; g_viewH = H;
         paint(W, H);
         SDL_RenderPresent(g_ren);
         SDL_Delay(1);
